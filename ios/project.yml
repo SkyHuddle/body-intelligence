@@ -1,0 +1,123 @@
+name: GymMaxx
+options:
+  bundleIdPrefix: com.skyhuddle
+  deploymentTarget:
+    iOS: "26.0"
+    watchOS: "26.0"
+  createIntermediateGroups: true
+fileGroups:
+  - StoreKit/Bruut.storekit
+settings:
+  base:
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+targets:
+  GymMaxx:
+    type: application
+    platform: iOS
+    sources: [GymMaxx]
+    dependencies:
+      - target: GymMaxxWidgets
+    info:
+      path: Support/GymMaxx-Info.plist
+      properties:
+        NSSupportsLiveActivities: true
+        NSAlarmKitUsageDescription: Bruut sounds an alarm when your rest is over, even with your phone on silent.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.skyhuddle.bruut.routine
+            CFBundleURLSchemes: [bruut]
+        NSCameraUsageDescription: Bruut uses the camera to scan food barcodes and take photos of meals. Photos stay on your phone.
+        NSHealthShareUsageDescription: Bruut reads sleep, heart rate, steps, meals and body measurements other apps saved, to pick today's weight, total your food and work out your numbers. It all stays on your phone.
+        NSHealthUpdateUsageDescription: Bruut saves your finished workouts to Apple Health so they count in Fitness.
+        NSPhotoLibraryUsageDescription: Pick a meal photo or a lab report to read. Nothing leaves your phone.
+    entitlements:
+      path: Support/GymMaxx.entitlements
+      properties:
+        com.apple.developer.healthkit: true
+        com.apple.developer.healthkit.access: []
+        com.apple.security.application-groups: [group.com.skyhuddle.bruut]
+        com.apple.developer.usernotifications.time-sensitive: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.skyhuddle.bruut
+        # The app has no icon yet (the logo isn't settled), and the exercise
+        # art catalog would otherwise make actool look for one.
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        SWIFT_VERSION: "6.0"
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        SWIFT_APPROACHABLE_CONCURRENCY: "YES"
+        GENERATE_INFOPLIST_FILE: "YES"
+        INFOPLIST_KEY_CFBundleDisplayName: Bruut
+        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: "YES"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UIUserInterfaceStyle: Dark
+        TARGETED_DEVICE_FAMILY: "1"
+  GymMaxxWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - GymMaxxWidgets
+      - GymMaxx/Shared
+    entitlements:
+      path: Support/GymMaxxWidgets.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.skyhuddle.bruut]
+    info:
+      path: Support/GymMaxxWidgets-Info.plist
+      properties:
+        CFBundleDisplayName: Bruut
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.skyhuddle.bruut.widgets
+        SWIFT_VERSION: "6.0"
+        SWIFT_APPROACHABLE_CONCURRENCY: "YES"
+        GENERATE_INFOPLIST_FILE: "YES"
+        SKIP_INSTALL: "YES"
+        TARGETED_DEVICE_FAMILY: "1"
+  BruutWatch:
+    type: application
+    platform: watchOS
+    sources: [BruutWatch]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.skyhuddle.bruut.watchkitapp
+        SWIFT_VERSION: "6.0"
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        SWIFT_APPROACHABLE_CONCURRENCY: "YES"
+        GENERATE_INFOPLIST_FILE: "YES"
+        INFOPLIST_KEY_CFBundleDisplayName: Bruut
+        INFOPLIST_KEY_WKCompanionAppBundleIdentifier: com.skyhuddle.bruut
+        INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp: "NO"
+        TARGETED_DEVICE_FAMILY: "4"
+  GymMaxxUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [GymMaxxUITests]
+    dependencies:
+      - target: GymMaxx
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.skyhuddle.bruut.uitests
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_TARGET_NAME: GymMaxx
+schemes:
+  GymMaxx:
+    build:
+      targets:
+        GymMaxx: all
+        GymMaxxUITests: [test]
+    run:
+      storeKitConfiguration: StoreKit/Bruut.storekit
+    test:
+      targets: [GymMaxxUITests]
+  BruutWatch:
+    build:
+      targets:
+        BruutWatch: all

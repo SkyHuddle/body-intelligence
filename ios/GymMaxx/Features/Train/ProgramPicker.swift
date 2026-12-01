@@ -1,0 +1,758 @@
+import SwiftUI
+
+/// The four main lifts a training-max program runs on.
+enum MainLift: String, CaseIterable, Identifiable {
+    case squat = "Squat", bench = "Bench", deadlift = "Deadlift", press = "Press"
+    var id: String { rawValue }
+    var exercise: String {
+        switch self {
+        case .squat: "Back Squat"
+        case .bench: "Bench Press"
+        case .deadlift: "Deadlift"
+        case .press: "Standing OHP"
+        }
+    }
+    var lower: Bool { self == .squat || self == .deadlift }
+
+    /// Your estimated max, from the log where Bruut has one.
+    var estimated: Int {
+        if let l = Mock.lifts.first(where: { $0.name == exercise }) { return l.e1rm }
+        switch self {
+        case .squat: return 315
+        case .bench: return 255
+        case .deadlift: return 375
+        case .press: return 155
+        }
+    }
+
+    private var key: String { "tm.\(rawValue.lowercased())" }
+
+    /// The training max the program works from.
+    var trainingMax: Int {
+        let v = UserDefaults.standard.integer(forKey: key)
+        return v > 0 ? v : ProgramMath.trainingMax(estimated: estimated, percent: ProgramState.tmPercent)
+    }
+
+    func setTrainingMax(_ v: Int) { UserDefaults.standard.set(v, forKey: key) }
+}
+
+/// Where you are in the program. Days are numbered, not dated, so a
+/// missed week never breaks anything.
+enum ProgramState {
+    static var tmPercent: Int {
+        let v = UserDefaults.standard.integer(forKey: "tmPercent")
+        return v == 85 ? 85 : 90
+    }
+    /// Week of the wave, 0 to 3 (3 is the lighter week).
+    static var week: Int {
+        if ProcessInfo.processInfo.arguments.contains("-uiTesting") { return 2 }
+        return min(3, max(0, UserDefaults.standard.integer(forKey: "waveWeek")))
+    }
+    /// Day of the week's four, 0 to 3: squat, bench, deadlift, press.
+    static var day: Int {
+        if ProcessInfo.processInfo.arguments.contains("-uiTesting") { return 1 }
+        return min(3, max(0, UserDefaults.standard.integer(forKey: "waveDay")))
+    }
+    static var wave: Int {
+        if ProcessInfo.processInfo.arguments.contains("-uiTesting") { return 3 }
+        return max(1, UserDefaults.standard.integer(forKey: "waveNumber"))
+    }
+    static var lift: MainLift { MainLift.allCases[day] }
+
+    static func advance() {
+        var d = day + 1, w = week
+        if d > 3 { d = 0; w += 1 }
+        if w > 3 {
+            w = 0
+            UserDefaults.standard.set(wave + 1, forKey: "waveNumber")
+            UserDefaults.standard.set(true, forKey: "waveDonePending")
+        }
+        UserDefaults.standard.set(d, forKey: "waveDay")
+        UserDefaults.standard.set(w, forKey: "waveWeek")
+    }
+}
+
+// MARK: - Picker
+
+/// Programs: one pick from your onboarding answers on top, then the rest,
+/// filtered by days a week.
+struct ProgramsView: View {
+    var onFinish: () -> Void = {}
+    @AppStorage("program") private var current = "Training Max Waves"
+    @AppStorage("daysPerWeek") private var daysPerWeek = 4
+    @State private var filter = 0
+
+    private let filters = ["All", "3 days", "4 days", "5+ days"]
+
+    @AppStorage("goal") private var goal = 0
+
+    /// Muscle goals look at the hypertrophy plans first, everything else at
+    /// the strength ones, then the first that fits your days.
+    private var picked: TrainingProgram {
+        let order = goal == 1 ? ["meso", "ppl", "powerUL"] : ["waves", "powerUL", "tiered", "weeklyVI"]
+        let ranked = order.compactMap { id in TrainingProgram.all.first { $0.id == id } } + TrainingProgram.all
+        return ranked.first { $0.days.contains(daysPerWeek) } ?? TrainingProgram.all[0]
+    }
+
+    private var goalText: String {
+        let goals = OnboardingFlow.goals
+        return goals.indices.contains(goal) ? goals[goal].0.lowercased() : "get stronger"
+    }
+
+    private var rest: [TrainingProgram] {
+        TrainingProgram.all.filter { $0 != picked }.filter { p in
+            switch filter {
+            case 1: p.days.contains(3)
+            case 2: p.days.contains(4)
+            case 3: p.days.upperBound >= 5
+            default: true
+            }
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Space.g5) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Caps(text: "\(TrainingProgram.all.count) programs", color: Sprint.coral)
+                    Text("Programs").tXL()
+                }
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(filters.enumerated()), id: \.offset) { i, f in
+                            Button { withAnimation(Motion.brisk) { filter = i } } label: {
+                                Text(f).font(.footnote.weight(.semibold))
+                                    .foregroundStyle(filter == i ? Sprint.coralInk : Color.white)
+                                    .padding(.horizontal, Space.g4).frame(height: 36)
+                                    .background(filter == i ? Sprint.coral : Sprint.s2, in: .capsule)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(filter == i ? .isSelected : [])
+                            .accessibilityIdentifier("programFilter-\(i)")
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+                .sensoryFeedback(.selection, trigger: filter)
+
+                NavigationLink { ProgramDetailView(program: picked, onFinish: onFinish) } label: { pickedCard }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("program-0")
+
+                VStack(alignment: .leading, spacing: Space.g2) {
+                    Caps(text: "More programs")
+                    ListCard {
+                        ForEach(Array(rest.enumerated()), id: \.element.id) { i, p in
+                            NavigationLink { ProgramDetailView(program: p, onFinish: onFinish) } label: {
+                                Row(divider: i < rest.count - 1) {
+                                    VStack(alignment: .leading, spacing: Space.g1) {
+                                        HStack(spacing: 6) {
+                                            Text(p.name).tTitle()
+                                            if p.name == current { Tag(text: "Yours") }
+                                        }
+                                        Text(p.who).tSub()
+                                    }
+                                } trailing: {
+                                    HStack(spacing: Space.g2) {
+                                        Text(p.daysText).font(.caption.weight(.bold)).foregroundStyle(Sprint.muted)
+                                            .padding(.horizontal, Space.g2).frame(height: 24)
+                                            .background(Sprint.s2, in: .capsule)
+                                        Image(systemName: "chevron.right").font(.footnote.weight(.bold)).foregroundStyle(Sprint.faint)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("program-\(i + 1)")
+                        }
+                    }
+                }
+                .animation(Motion.calm, value: filter)
+            }
+            .sprintScreen()
+            .padding(.top, Space.g2)
+            .padding(.bottom, Space.g8)
+        }
+        .scrollIndicators(.hidden)
+        .background(Sprint.bg)
+        .toolbarVisibility(.visible, for: .navigationBar)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var pickedCard: some View {
+        VStack(alignment: .leading, spacing: Space.g4) {
+            HStack {
+                Caps(text: "Picked for you · \(daysPerWeek) days, \(goalText)", color: Sprint.coral)
+                Spacer(minLength: Space.g2)
+                Image(systemName: "chevron.right").font(.footnote.weight(.bold)).foregroundStyle(Sprint.faint)
+            }
+            VStack(alignment: .leading, spacing: Space.g1) {
+                Text(picked.name).font(.display(36, .heavy)).textCase(.uppercase)
+                    .lineLimit(2).minimumScaleFactor(0.7)
+                Text(picked.blurb).tSub()
+            }
+            HeroStatTray(stats: [
+                (value: picked.days.lowerBound == picked.days.upperBound ? "\(picked.days.lowerBound)" : "\(picked.days.lowerBound) to \(picked.days.upperBound)", label: "Days a week"),
+                (value: "\(picked.minutes)", label: "Minutes"),
+                (value: picked.level, label: "Level"),
+            ])
+        }
+        .padding(Space.g4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background { HeroBackground(glow: Sprint.coral, ghost: .barbell) }
+        .clipShape(.rect(cornerRadius: 24, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Sprint.coral.opacity(0.35), lineWidth: 1) }
+        .contentShape(.rect)
+    }
+}
+
+// MARK: - Program page
+
+/// What it is, how it moves in three lines, what happens when you miss,
+/// and real weights at your max, not percentages to work out.
+struct ProgramDetailView: View {
+    let program: TrainingProgram
+    var onFinish: () -> Void = {}
+    @AppStorage("program") private var current = "Training Max Waves"
+    @State private var week = 0
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Space.g6) {
+                VStack(alignment: .leading, spacing: Space.g3) {
+                    Text(program.detail).tCap()
+                    VStack(alignment: .leading, spacing: -8) {
+                        ForEach(Array(program.words.enumerated()), id: \.offset) { i, w in
+                            OutlineWord(text: w, outline: i > 0, strength: i == 1 ? 0.55 : 0.3)
+                        }
+                    }
+                    .accessibilityElement()
+                    .accessibilityLabel(program.name)
+                    .accessibilityAddTraits(.isHeader)
+                    Text(program.blurb).tSub()
+                }
+
+                VStack(alignment: .leading, spacing: Space.g2) {
+                    Caps(text: "How it moves")
+                    VStack(alignment: .leading, spacing: Space.g4) {
+                        ForEach(Array(program.rules.enumerated()), id: \.offset) { i, r in
+                            HStack(alignment: .firstTextBaseline, spacing: Space.g3) {
+                                Text("\(i + 1)").font(.display(24, .heavy)).foregroundStyle(Sprint.coral).frame(width: 20)
+                                Text(r).font(.subheadline)
+                            }
+                        }
+                        Rectangle().fill(Sprint.line).frame(height: 1)
+                        HStack(alignment: .firstTextBaseline, spacing: Space.g3) {
+                            Image(systemName: "arrow.uturn.backward").font(.caption.weight(.bold)).foregroundStyle(Sprint.muted).frame(width: 20)
+                            Text(program.miss).tSub()
+                        }
+                    }
+                    .padding(Space.g4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Sprint.s1, in: .rect(cornerRadius: Radius.panel, style: .continuous))
+                    .overlay { RoundedRectangle(cornerRadius: Radius.panel, style: .continuous).strokeBorder(Color.white.opacity(0.05), lineWidth: 1) }
+                }
+
+                if program.kind == .waves { waveTable } else { weekRow }
+
+                if program.name == current {
+                    VStack(spacing: Space.g2) {
+                        Text("You're on this program").tSub()
+                        if program.kind == .waves {
+                            NavigationLink { TrainingMaxView(program: program, onFinish: onFinish) } label: {
+                                Text("Check your maxes")
+                            }
+                            .buttonStyle(.sprint(.secondary))
+                            .accessibilityIdentifier("checkMaxes")
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                } else if program.kind == .waves {
+                    NavigationLink { TrainingMaxView(program: program, onFinish: onFinish) } label: {
+                        Text("Start program")
+                    }
+                    .buttonStyle(.sprint())
+                    .accessibilityIdentifier("startProgram")
+                } else {
+                    Button("Start program") {
+                        current = program.name
+                        Feel.entered()
+                        onFinish()
+                    }
+                    .buttonStyle(.sprint())
+                    .accessibilityIdentifier("startProgram")
+                }
+            }
+            .sprintScreen()
+            .padding(.top, Space.g2)
+            .padding(.bottom, Space.g8)
+        }
+        .scrollIndicators(.hidden)
+        .background(Sprint.bg)
+        .toolbarVisibility(.visible, for: .navigationBar)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var waveTable: some View {
+        let tm = MainLift.bench.trainingMax
+        let sets = ProgramMath.day(ProgramMath.waveWeek(week), tm: tm, readiness: .green)
+        let plan = ProgramMath.waveWeek(week)
+        return VStack(alignment: .leading, spacing: Space.g3) {
+            Caps(text: "Bench, at a \(tm) max")
+            Picker("Week", selection: $week.animation(Motion.calm)) {
+                Text("W1").tag(0); Text("W2").tag(1); Text("W3").tag(2); Text("Deload").tag(3)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("programWeek")
+            ListCard {
+                ForEach(Array(sets.enumerated()), id: \.offset) { i, s in
+                    Row(divider: i < sets.count - 1) {
+                        Text("\(plan[i].percent)%").font(.subheadline.weight(.semibold)).foregroundStyle(Sprint.muted).monospacedDigit()
+                    } trailing: {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text("\(s.weight)").nM().contentTransition(.numericText(value: Double(s.weight)))
+                            Text(s.repsText).font(.subheadline.weight(.semibold)).foregroundStyle(s.allOut ? Sprint.coral : Sprint.muted)
+                        }
+                    }
+                }
+            }
+            Text(week == 3 ? "Lighter week. Then the training max goes up."
+                 : "Last set: as many good reps as you can. Then 5 × 10 at \(ProgramMath.round(Double(tm) * 0.5)) as Big Volume.").tSub()
+        }
+    }
+
+    private var weekRow: some View {
+        HStack(spacing: 5) {
+            ForEach(Array(zip(["M", "T", "W", "T", "F", "S", "S"], program.week).enumerated()), id: \.offset) { _, pair in
+                let on = pair.1 != "-"
+                VStack(spacing: 5) {
+                    Text(on ? String(pair.1) : "")
+                        .font(.display(17, .heavy))
+                        .foregroundStyle(on ? Sprint.coralInk : .clear)
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .background(on ? Sprint.coral : .clear, in: .rect(cornerRadius: 9, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Sprint.line, lineWidth: on ? 0 : 1)
+                        }
+                    Text(pair.0).font(.caption2.weight(.semibold)).foregroundStyle(Sprint.faint)
+                }
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel("Trains \(program.daysText) a week")
+    }
+}
+
+// MARK: - Training max
+
+/// No max test on day one: Bruut already has an estimate for each lift, so
+/// this is a check, not a form.
+struct TrainingMaxView: View {
+    let program: TrainingProgram
+    var onFinish: () -> Void = {}
+    @AppStorage("program") private var current = "Training Max Waves"
+    @AppStorage("tmPercent") private var percent = 90
+    @State private var estimates: [MainLift: Int] = Dictionary(uniqueKeysWithValues: MainLift.allCases.map { ($0, $0.estimated) })
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.g5) {
+            VStack(alignment: .leading, spacing: Space.g1) {
+                Text("Your maxes").tL()
+                Text("Estimated from your best recent sets. Change any you know better.").tSub()
+            }
+            VStack(spacing: 0) {
+                ForEach(Array(MainLift.allCases.enumerated()), id: \.element.id) { i, lift in
+                    let est = estimates[lift] ?? lift.estimated
+                    Row(divider: i < MainLift.allCases.count - 1) {
+                        VStack(alignment: .leading, spacing: Space.g1) {
+                            Text(lift.rawValue).tTitle()
+                            Text("Best \(est) · training max \(ProgramMath.trainingMax(estimated: est, percent: percent))").tSub()
+                                .contentTransition(.numericText())
+                        }
+                    } trailing: {
+                        HStack(spacing: 6) {
+                            stepButton("minus", "5 lb less on \(lift.rawValue)") { estimates[lift] = max(45, est - 5) }
+                            stepButton("plus", "5 lb more on \(lift.rawValue)") { estimates[lift] = est + 5 }
+                        }
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: Space.g2) {
+                Text("Train from").tTitle()
+                Picker("Train from", selection: $percent.animation(Motion.calm)) {
+                    Text("85%").tag(85); Text("90%").tag(90)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("tmPercent")
+                Text("90% is the usual start. 85% gives more room to climb.").tSub()
+            }
+            Spacer(minLength: 0)
+            Button("Looks right") {
+                for lift in MainLift.allCases {
+                    lift.setTrainingMax(ProgramMath.trainingMax(estimated: estimates[lift] ?? lift.estimated, percent: percent))
+                }
+                UserDefaults.standard.set(0, forKey: "waveWeek")
+                UserDefaults.standard.set(0, forKey: "waveDay")
+                UserDefaults.standard.set(1, forKey: "waveNumber")
+                current = program.name
+                Feel.entered()
+                onFinish()
+            }
+            .buttonStyle(.sprint())
+            .padding(.bottom, Space.g2)
+            .accessibilityIdentifier("maxesLookRight")
+        }
+        .sprintScreen()
+        .background(Sprint.bg)
+        .toolbarVisibility(.visible, for: .navigationBar)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func stepButton(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button {
+            Feel.selection()
+            withAnimation(Motion.brisk) { action() }
+        } label: {
+            Image(systemName: icon).font(.system(size: 13, weight: .bold))
+                .frame(width: 44, height: 44)
+                .background(Sprint.s2, in: .circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
+// MARK: - The day
+
+/// Readiness protects, never pushes. Green runs the plan, amber keeps the
+/// weights and trims volume, red takes 10% off and drops the all-out set.
+struct ProgramDayView: View {
+    @Environment(WorkoutSession.self) private var session
+    @State private var readiness: ProgramMath.Readiness = ProgramMath.Readiness(score: Recovery.shared.hasData ? Recovery.shared.readiness : Mock.readiness)
+    @State private var asWritten = false
+
+    private var lift: MainLift { ProgramState.lift }
+    private var effective: ProgramMath.Readiness { asWritten ? .green : readiness }
+    /// Set by Welcome back: the first day after a break runs at 80 to 100%.
+    @State private var comeback = UserDefaults.standard.integer(forKey: "comebackPercent")
+    private var scale: Double { (1...99).contains(comeback) ? Double(comeback) / 100 : 1 }
+    private var sets: [ProgramMath.DaySet] {
+        ProgramMath.day(ProgramMath.waveWeek(ProgramState.week), tm: lift.trainingMax, readiness: effective).map {
+            ProgramMath.DaySet(weight: ProgramMath.round(Double($0.weight) * scale), reps: $0.reps, allOut: $0.allOut, capped: $0.capped)
+        }
+    }
+    private var volume: (sets: Int, reps: Int, weight: Int) { ProgramMath.bigVolume(tm: lift.trainingMax, readiness: effective) }
+
+    private var line: String {
+        if scale < 1 { return "First day back at \(comeback)%. Full weights again next session." }
+        return switch effective {
+        case .green: asWritten && readiness != .green ? "Running it as written, your call." : "Slept well and HRV is normal. Run it as written."
+        case .amber: "Short night. Same weights, top set capped, volume trimmed."
+        case .red: "HRV well under your normal. 10% lighter, no all-out set."
+        }
+    }
+
+    private var tint: Color {
+        switch readiness {
+        case .green: Sprint.green
+        case .amber: Sprint.amber
+        case .red: Sprint.coral
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.g4) {
+            dayHero
+            HStack(spacing: Space.g3) {
+                Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Sprint.coral)
+                    .frame(width: 36, height: 36)
+                    .background(Sprint.coralSoft, in: .rect(cornerRadius: 10, style: .continuous))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Caps(text: "Then big volume")
+                    Text("\(volume.sets) × \(volume.reps) at \(volume.weight) lb").font(.subheadline.weight(.semibold)).monospacedDigit()
+                        .contentTransition(.numericText())
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(Space.g3)
+            .background(Sprint.s1, in: .rect(cornerRadius: 18, style: .continuous))
+            .accessibilityElement(children: .combine)
+            VStack(alignment: .leading, spacing: Space.g2) {
+                Text("Preview readiness").tCap()
+                Picker("Readiness", selection: $readiness.animation(Motion.calm)) {
+                    ForEach(ProgramMath.Readiness.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("dayReadiness")
+            }
+            Text("A light day never counts as a miss, so your max won't reset over one bad night.").tSub()
+            Spacer(minLength: 0)
+            HStack(spacing: Space.g3) {
+                if readiness != .green {
+                    Button(asWritten ? "Use readiness" : "As written") {
+                        Feel.selection()
+                        withAnimation(Motion.calm) { asWritten.toggle() }
+                    }
+                    .buttonStyle(.sprint(.secondary))
+                    .accessibilityIdentifier("asWritten")
+                }
+                Button("Start") { start() }
+                    .buttonStyle(.sprint())
+                    .accessibilityIdentifier("programStart")
+            }
+            .padding(.bottom, Space.g2)
+        }
+        .sprintScreen()
+        .background(Sprint.bg)
+        .toolbarVisibility(.visible, for: .navigationBar)
+        .navigationTitle("Today · Day \(ProgramState.day + 1)")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    /// The day as a hero: the lift big, the readiness call under it, and
+    /// the sets as a ladder, each bar as long as its weight, the all-out
+    /// set in coral.
+    private var dayHero: some View {
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let top = max(1, sets.map(\.weight).max() ?? 1)
+        return VStack(alignment: .leading, spacing: Space.g4) {
+            VStack(alignment: .leading, spacing: Space.g1) {
+                HStack {
+                    Caps(text: "Week \(ProgramState.week + 1) · \(effective.tag)", color: effective == .green ? Sprint.coral : tint)
+                    Spacer(minLength: 0)
+                }
+                Text(lift.rawValue).font(.display(56, .black)).textCase(.uppercase)
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                HStack(alignment: .top, spacing: Space.g2) {
+                    Circle().fill(tint).frame(width: 8, height: 8).padding(.top, 6)
+                    Text(line).tSub()
+                }
+            }
+            VStack(spacing: Space.g2) {
+                ForEach(Array(sets.enumerated()), id: \.offset) { i, s in
+                    HStack(spacing: Space.g3) {
+                        Text("\(i + 1)").font(.display(15, .heavy)).foregroundStyle(Sprint.muted)
+                            .frame(width: 16)
+                        GeometryReader { geo in
+                            Capsule()
+                                .fill(s.allOut ? Sprint.coral : Color.white.opacity(0.14))
+                                .frame(width: max(24, geo.size.width * CGFloat(s.weight) / CGFloat(top)), height: 8)
+                                .frame(maxHeight: .infinity, alignment: .center)
+                        }
+                        .frame(height: 28)
+                        HStack(alignment: .firstTextBaseline, spacing: 3) {
+                            Text("\(s.weight)").font(.display(24, .heavy)).monospacedDigit()
+                                .contentTransition(.numericText(value: Double(s.weight)))
+                            Text(s.repsText).font(.subheadline.weight(.semibold)).foregroundStyle(s.allOut ? Sprint.coral : Sprint.muted)
+                        }
+                        .frame(minWidth: 96, alignment: .trailing)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Set \(i + 1), \(s.weight) pounds, \(s.repsText)")
+                }
+            }
+            .padding(Space.g3)
+            .background(Color.white.opacity(0.04), in: .rect(cornerRadius: 14, style: .continuous))
+        }
+        .padding(Space.g4)
+        .background { HeroBackground(glow: tint, ghost: .barbell) }
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(Color.white.opacity(0.06), lineWidth: 1) }
+    }
+
+    private func start() {
+        UserDefaults.standard.removeObject(forKey: "comebackPercent")
+        guard let e = ExerciseLibrary.named(lift.exercise) else { session.start(); return }
+        // The logged lift keeps its history, so the all-out set can still
+        // be a record. A lift Bruut hasn't seen starts from the library.
+        let base = Mock.lifts.first { $0.name == lift.exercise } ?? Lift.planned(e, scheme: "3 × 5", weight: nil)
+        let main = base.programmed(id: base.id, name: base.name, sets: sets.count, reps: sets.last?.reps ?? 5,
+                                   today: sets.last?.weight ?? 0, rest: 180)
+        let volumeLift = base.programmed(id: "\(base.id)-volume", name: "\(base.name), volume", sets: volume.sets,
+                                         reps: volume.reps, today: volume.weight, rest: 90, keepsRecords: false)
+        session.start(program: [
+            (lift: main, sets: sets.map { (weight: $0.weight, reps: $0.reps) }),
+            (lift: volumeLift, sets: Array(repeating: (weight: volume.weight, reps: volume.reps), count: volume.sets)),
+        ])
+    }
+}
+
+extension Lift {
+    /// The same lift with the program's sets, reps and weight.
+    func programmed(id: String, name: String, sets: Int, reps: Int, today: Int, rest: Int, keepsRecords: Bool = true) -> Lift {
+        Lift(id: id, name: name, kit: kit, sets: sets, reps: reps, today: today,
+             best: keepsRecords ? best : 0, bestReps: keepsRecords ? bestReps : 0, bestWhen: bestWhen,
+             e1rm: keepsRecords ? e1rm : 0, gain: gain, trend: trend, history: keepsRecords ? history : [], repBests: repBests,
+             volume: volume, primary: primary, secondary: secondary, steps: steps, cue: cue, mistake: mistake,
+             restSeconds: rest, hands: hands, unilateral: unilateral)
+    }
+}
+
+// MARK: - Cards on Train
+
+/// End of a wave: maxes go up on their own and say why.
+struct WaveDoneCard: View {
+    var dismiss: () -> Void
+    private var results: [ProgramMath.WaveResult] {
+        [ProgramMath.endWave(lift: "Squat", lower: true, tm: 285, topReps: 7),
+         ProgramMath.endWave(lift: "Bench", lower: false, tm: 230, topReps: 4),
+         ProgramMath.endWave(lift: "Deadlift", lower: true, tm: 340, topReps: 6),
+         ProgramMath.endWave(lift: "Press", lower: false, tm: 140, topReps: 2)]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.g3) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Wave \(max(1, ProgramState.wave - 1)) done").tCap()
+                Text("Maxes go up").tL()
+            }
+            VStack(spacing: 0) {
+                ForEach(Array(results.enumerated()), id: \.offset) { i, r in
+                    Row(divider: i < results.count - 1) {
+                        TitleSub(title: r.lift, sub: r.topSet)
+                    } trailing: {
+                        HStack(spacing: Space.g2) {
+                            Text("\(r.old)").font(.subheadline.weight(.semibold)).foregroundStyle(Sprint.muted).monospacedDigit()
+                            Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(Sprint.faint)
+                            Text("\(r.new)").nM()
+                            Text(r.change).font(.caption.weight(.bold))
+                                .foregroundStyle(r.reset ? Sprint.amber : Sprint.green)
+                                .frame(minWidth: 40, alignment: .trailing)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            if let reset = results.first(where: \.reset) {
+                Text("\(reset.lift) resets to \(reset.new). Two reps at 95% means the old max was too high, and starting a little lower is how it keeps climbing.").tSub()
+            }
+            Button("Start wave \(ProgramState.wave)") {
+                Feel.entered()
+                dismiss()
+            }
+            .buttonStyle(.sprint(.secondary, .medium))
+            .accessibilityIdentifier("startWave")
+        }
+        .panel()
+        .accessibilityIdentifier("waveDone")
+    }
+}
+
+/// A lighter week, suggested early when lifts stall and readiness is low.
+/// Always asks first.
+struct DeloadCard: View {
+    var take: () -> Void
+    var notYet: () -> Void
+    private let trend = [78, 74, 80, 71, 66, 70, 62, 58, 64, 49, 55, 44, 52, 41]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.g3) {
+            HStack(spacing: Space.g2) {
+                Image(systemName: "leaf.fill").font(.caption.weight(.bold)).foregroundStyle(Sprint.green)
+                Text("Suggested").tCap()
+            }
+            Text("A lighter week").tL()
+            Text("Bench and press have stalled for 2 weeks, and readiness was low 3 of the last 7 days.").tSub()
+            HStack(spacing: Space.g2) {
+                fact("Volume", "40% fewer sets")
+                fact("Weight", "10% lighter")
+                fact("Length", "One week")
+            }
+            HStack(alignment: .bottom, spacing: 3) {
+                ForEach(Array(trend.enumerated()), id: \.offset) { _, v in
+                    Capsule().fill(v >= 70 ? Sprint.green : v >= 55 ? Sprint.amber : Sprint.coral)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: CGFloat(v) * 0.4)
+                }
+            }
+            .frame(height: 34, alignment: .bottom)
+            .accessibilityElement()
+            .accessibilityLabel("Readiness over the last 14 days, falling from 78 to 41")
+            HStack(spacing: Space.g3) {
+                Button("Not yet", action: notYet).buttonStyle(.sprint(.secondary, .medium))
+                Button("Take it", action: take).buttonStyle(.sprint(.tint, .medium)).accessibilityIdentifier("takeDeload")
+            }
+        }
+        .panel()
+        .accessibilityIdentifier("deloadCard")
+    }
+
+    private func fact(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).tCap()
+            Text(value).font(.footnote.weight(.semibold)).lineLimit(2).minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(Space.g2)
+        .background(Sprint.s2, in: .rect(cornerRadius: Radius.small, style: .continuous))
+    }
+}
+
+/// After a week or more off: the program waits on its day, and offers a
+/// lighter restart that climbs back in two sessions.
+struct WelcomeBackCard: View {
+    let daysOff: Int
+    @State private var percent = 90
+    var start: (Int) -> Void
+
+    var body: some View {
+        let plan = ProgramMath.day(ProgramMath.waveWeek(ProgramState.week), tm: ProgramState.lift.trainingMax, readiness: .green)
+        let top = ProgramMath.round(Double(plan.last?.weight ?? 0) * Double(percent) / 100)
+        VStack(alignment: .leading, spacing: Space.g3) {
+            HStack(spacing: Space.g2) {
+                Image(systemName: "calendar").font(.caption.weight(.bold)).foregroundStyle(Sprint.coral)
+                Text("\(daysOff) days off").tCap()
+            }
+            Text("Welcome back").tL()
+            Text("No problem. Your program waits on day \(ProgramState.day + 1), not on a calendar date.").tSub()
+            Picker("Start at", selection: $percent.animation(Motion.calm)) {
+                Text("100%").tag(100); Text("90%").tag(90); Text("80%").tag(80)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("welcomePercent")
+            Text("Bruut suggests 90% after a week or more off. Full weights again the session after.").tSub()
+            HStack {
+                Text("\(ProgramState.lift.rawValue) · top set").tTitle()
+                Spacer()
+                Text("\(top)").nM().contentTransition(.numericText(value: Double(top)))
+            }
+            Button("Pick up day \(ProgramState.day + 1)") { start(percent) }
+                .buttonStyle(.sprint(.primary, .medium))
+                .accessibilityIdentifier("pickUpDay")
+        }
+        .panel()
+        .accessibilityIdentifier("welcomeBack")
+    }
+}
+
+/// A word in the giant condensed face, solid or drawn as an outline.
+struct OutlineWord: View {
+    let text: String
+    let outline: Bool
+    let strength: Double
+    var size: CGFloat = 64
+
+    var body: some View {
+        let word = Text(text.uppercased()).font(.display(size))
+        if outline {
+            // Outline: the word drawn eight times a hair off centre, then
+            // filled with the background colour so only the edge shows.
+            ZStack {
+                ZStack {
+                    ForEach(0..<8, id: \.self) { k in
+                        let a = Double(k) * .pi / 4
+                        word.foregroundStyle(.white).offset(x: cos(a) * 1.5, y: sin(a) * 1.5)
+                    }
+                }
+                .compositingGroup()
+                .opacity(strength)
+                word.foregroundStyle(Sprint.bg)
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.5)
+        } else {
+            word.foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.5)
+        }
+    }
+}
