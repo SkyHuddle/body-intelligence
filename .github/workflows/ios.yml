@@ -1,0 +1,170 @@
+name: iOS build & screenshots
+
+on:
+  push:
+    branches: [main, "claude/**"]
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  pull_request:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+# A commit whose message has [speed only] just measures speed (no screenshot
+# walk), in its own group, so a baseline and a full run can go side by side.
+concurrency:
+  group: ios-${{ github.ref }}-${{ contains(github.event.head_commit.message, '[speed only]') && 'speed' || 'full' }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    # Apple Silicon (macos-26) runners sat queued for this repo; Intel ones start promptly.
+    runs-on: macos-26-intel
+    timeout-minutes: 175
+    env:
+      SPEED_ONLY: ${{ contains(github.event.head_commit.message, '[speed only]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+          # Keep compiling after the first error so one run shows them all.
+          defaults write com.apple.dt.Xcode IDEBuildingContinueBuildingAfterErrors -bool YES
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Pick and boot simulator
+        id: sim
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          ios = sorted(((k, d) for k, v in devices.items() if "iOS-26" in k for d in v if d["name"].startswith("iPhone")), key=lambda kd: (kd[0], kd[1]["name"]))
+          pro = [d for k, d in ios if d["name"].endswith(" Pro")]
+          pick = (pro or [d for k, d in ios])[-1]
+          print(pick["udid"])
+          sys.stderr.write("Simulator: " + pick["name"] + "\n")
+          ')
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl status_bar "$UDID" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+
+      - name: Build and capture screenshots
+        id: shots
+        if: env.SPEED_ONLY != 'true'
+        working-directory: ios
+        env:
+          TEST_RUNNER_SCREENSHOT_DIR: ${{ github.workspace }}/ios/screenshots
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild test \
+            -project GymMaxx.xcodeproj \
+            -scheme GymMaxx \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -resultBundlePath build/GymMaxx.xcresult \
+            -skip-testing:GymMaxxUITests/PerformanceTests \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee build/raw.log | xcbeautify --renderer github-actions
+
+      - name: List every compiler error
+        if: failure()
+        working-directory: ios
+        run: |
+          grep -E ":[0-9]+:[0-9]+: error:" build/raw.log | sed "s|.*/ios/||" | sort -u | head -80 || true
+          echo "Last UI test steps before the failure:"
+          grep -E "^ +t = " build/raw.log | tail -40 || true
+          echo "Test failures and crashes:"
+          grep -nE "error: -\[|Failed|failed|crash|Crash|Early unexpected exit|Restarting after|signal|Terminating app" build/raw.log | grep -v "Compiling\|warning:" | tail -30 || true
+          echo "Last lines of the raw log:"
+          tail -n 40 build/raw.log | cut -c1-300 || true
+
+      - name: Upload screenshots
+        if: always() && env.SPEED_ONLY != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: ios/screenshots
+          if-no-files-found: warn
+
+      - name: Commit preview screenshots
+        if: success() && github.event_name == 'push' && env.SPEED_ONLY != 'true'
+        run: |
+          rm -rf ios/Previews && mkdir -p ios/Previews
+          for f in ios/screenshots/*.png; do
+            sips -s format jpeg -s formatOptions 72 --resampleWidth 590 "$f" --out "ios/Previews/$(basename "${f%.png}").jpg" >/dev/null
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ios/Previews
+          git diff --cached --quiet && exit 0
+          git commit -m "Update Simulator previews [skip ci]"
+          git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Measure speed (Release build)
+        if: success()
+        continue-on-error: true
+        timeout-minutes: 140
+        working-directory: ios
+        run: |
+          mkdir -p build
+          if [ "$SPEED_ONLY" = "true" ] && [ -f Scripts/speed-ab.txt ]; then
+            # Before and after side by side on this one Simulator.
+            read -r BEFORE AFTER < Scripts/speed-ab.txt
+            Scripts/speed-ab.sh "${{ steps.sim.outputs.udid }}" "$BEFORE" "$AFTER" 2 > build/perf.log 2>&1 || true
+            cat build/perf.log | tail -60
+          else
+            xcodebuild test \
+              -project GymMaxx.xcodeproj \
+              -scheme GymMaxx \
+              -configuration Release \
+              -destination "id=${{ steps.sim.outputs.udid }}" \
+              -only-testing:GymMaxxUITests/PerformanceTests \
+              CODE_SIGNING_ALLOWED=NO \
+              > build/perf.log 2>&1 || true
+            grep -E "PERF |measured \[" build/perf.log | sed -E "s/.*(PERF )/\1/" | sort -u > build/perf-summary.txt || true
+          fi
+          {
+            echo "### Speed (Simulator, Release build)"
+            echo '```'
+            cat build/perf-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat build/perf-summary.txt
+          grep -E "error:|Test Case .*(passed|failed)" build/perf.log | head -40 || true
+
+      - name: Upload speed results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: speed-${{ github.sha }}
+          path: |
+            ios/build/perf-summary.txt
+            ios/build/perf.log
+          if-no-files-found: warn
+
+      - name: Build the Watch app
+        if: always() && env.SPEED_ONLY != 'true'
+        working-directory: ios
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild build \
+            -project GymMaxx.xcodeproj \
+            -scheme BruutWatch \
+            -destination "generic/platform=watchOS Simulator" \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee build/watch.log | xcbeautify --renderer github-actions \
+            || { grep -E ":[0-9]+:[0-9]+: error:" build/watch.log | sed "s|.*/ios/||" | sort -u | head -40; exit 1; }
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcresult
+          path: ios/build/GymMaxx.xcresult

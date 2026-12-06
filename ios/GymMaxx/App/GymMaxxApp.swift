@@ -1,0 +1,274 @@
+import SwiftUI
+import UserNotifications
+
+@main
+struct GymMaxxApp: App {
+    @State private var session = WorkoutSession()
+    @AppStorage("onboarded") private var onboarded = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var received: SharedRoutine?
+    /// Set when onboarding finishes. A launch argument like -onboarded NO
+    /// outranks anything written to UserDefaults, so the stored flag alone
+    /// can't end a UI test's first run.
+    @State private var finishedFirstRun = false
+    /// Cold start only: a fresh process shows the splash once, and a deep
+    /// link or a UI test skips it.
+    @State private var splash = (!Motion.uiTesting && UserDefaults.standard.bool(forKey: "onboarded"))
+        || ProcessInfo.processInfo.arguments.contains("-splashHold")
+
+    var body: some Scene {
+        WindowGroup {
+            Group {
+                if onboarded || finishedFirstRun {
+                    RootView()
+                        .transition(.opacity)
+                } else {
+                    FirstRunView {
+                        withAnimation(Motion.calm) {
+                            onboarded = true
+                            finishedFirstRun = true
+                        }
+                    }
+                        .transition(.opacity)
+                }
+            }
+            .overlay {
+                if splash {
+                    SplashView { withAnimation(.easeOut(duration: 0.15)) { splash = false } }
+                        .transition(.opacity)
+                }
+            }
+            .environment(session)
+            .preferredColorScheme(.dark)
+            .tint(Sprint.coral)
+            // UI tests: nothing animates, so queries never wait on motion.
+            .transaction { if Motion.uiTesting { $0.disablesAnimations = true } }
+            .onOpenURL { splash = false; route($0) }
+            .task {
+                UNUserNotificationCenter.current().delegate = NotificationRouter.shared
+                NotificationRouter.shared.open = { route($0) }
+                WidgetSync.connect(session)
+                await Recovery.shared.refresh()
+                // Chores wait until the splash and first frames have run:
+                // nothing on screen needs them yet.
+                try? await Task.sleep(for: .seconds(1.2))
+                Feel.installNotificationSounds()
+                WidgetSync.publish(session)
+            }
+            .sheet(item: $received) { ReceivedRoutineView(routine: $0) }
+            .onChange(of: scenePhase) { _, phase in
+                switch phase {
+                case .background: RestAlerts.shared.appMovedToBackground()
+                case .active:
+                    RestAlerts.shared.appCameBack()
+                    WidgetSync.publish(session)
+                default: break
+                }
+            }
+        }
+    }
+
+    /// bruut://start from the Today widget, bruut://recap from the Monday
+    /// notification; anything else is a shared routine.
+    private func route(_ url: URL) {
+        guard url.scheme == "bruut" else { received = SharedRoutine(url: url); return }
+        switch url.host {
+        case "start": if onboarded || finishedFirstRun { session.start() }
+        case "recap": if onboarded || finishedFirstRun { session.showsRecap = true }
+        case "home", "health", "comeback": break
+        default: received = SharedRoutine(url: url)
+        }
+    }
+}
+
+/// Opens what a tapped notification points to, and lets banners show
+/// while the app is open.
+final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = NotificationRouter()
+    var open: ((URL) -> Void)?
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        guard let link = response.notification.request.content.userInfo["url"] as? String, let url = URL(string: link) else { return }
+        await MainActor.run { NotificationRouter.shared.open?(url) }
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+}
+
+enum AppTab: Hashable { case home, train, eat, health, start }
+
+struct RootView: View {
+    @Environment(WorkoutSession.self) private var session
+    @State private var tab: AppTab = .home
+    @State private var homePath = NavigationPath()
+    @State private var trainPath = NavigationPath()
+    @State private var eatPath = NavigationPath()
+    @State private var healthPath = NavigationPath()
+    @State private var startPath = NavigationPath()
+    /// Home's workout card zooms open into the live workout.
+    @Namespace private var workoutZoom
+
+    var body: some View {
+        @Bindable var session = session
+        TabView(selection: $tab) {
+            // One symbol family, all filled, all the same optical weight, and
+            // each one says what a lifter does there.
+            Tab("Home", systemImage: "house.fill", value: AppTab.home) {
+                stack($homePath) { HomeView(path: $homePath) }
+            }
+            Tab("Train", systemImage: "figure.strengthtraining.traditional", value: AppTab.train) {
+                stack($trainPath) { TrainView(path: $trainPath) }
+            }
+            Tab("Eat", systemImage: "fork.knife", value: AppTab.eat) {
+                stack($eatPath) { EatView() }
+            }
+            Tab("Health", systemImage: "heart.fill", value: AppTab.health) {
+                stack($healthPath) { HealthView() }
+            }
+            // Its own glass circle at the trailing edge, the way Music and
+            // Photos split search off: today's workout is one tap from anywhere.
+            Tab(value: AppTab.start, role: .search) {
+                stack($startPath) { WorkoutPreview() }
+            } label: {
+                Label(session.isActive ? "Workout" : "Start", systemImage: session.isActive ? "bolt.fill" : "play.fill")
+            }
+        }
+        .tabBarMinimizeBehavior(.onScrollDown)
+        .workoutAccessory(session.isActive)
+        .sensoryFeedback(.selection, trigger: tab)
+        .fullScreenCover(isPresented: $session.showsLogger) {
+            LoggerView().navigationTransition(.zoom(sourceID: WorkoutZoom.id, in: workoutZoom))
+        }
+        .fullScreenCover(isPresented: $session.showsDone) { DoneView() }
+        .environment(\.workoutZoom, workoutZoom)
+        .onAppear { Perf.rootAppeared() }
+    }
+
+    private func stack<Content: View>(_ path: Binding<NavigationPath>, @ViewBuilder _ content: () -> Content) -> some View {
+        NavigationStack(path: path) {
+            content()
+                .toolbarVisibility(.hidden, for: .navigationBar)
+                .navigationDestination(for: Route.self) { route in
+                    switch route {
+                    case .profile: ProfileView()
+                    case .workout: WorkoutPreview()
+                    case .programs: ProgramsView { path.wrappedValue = NavigationPath() }
+                    case .programDay: ProgramDayView()
+                    case .muscles: MusclesView()
+                    case .together: TrainTogetherView()
+                    case .steps: StepsView()
+                    case .monthlyRecap: MonthlyRecapView()
+                    }
+                }
+        }
+        .overlay { EdgeFades() }
+    }
+}
+
+/// Scrolling content fades out under the status bar, and dims a little under
+/// the glass tab bar and workout accessory. Sits in
+/// the stack's safe areas only, so it never dims content a screen shows.
+private struct EdgeFades: View {
+    var body: some View {
+        GeometryReader { g in
+            VStack(spacing: 0) {
+                LinearGradient(stops: [.init(color: Sprint.bg, location: 0), .init(color: Sprint.bg.opacity(0.85), location: 0.55),
+                                       .init(color: Sprint.bg.opacity(0), location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: g.safeAreaInsets.top + 10)
+                Spacer(minLength: 0)
+                // Light on purpose: the glass bar should bend the content under
+                // it, not sit on a black band.
+                LinearGradient(stops: [.init(color: Sprint.bg.opacity(0), location: 0), .init(color: Sprint.bg.opacity(0.35), location: 0.5),
+                                       .init(color: Sprint.bg.opacity(0.55), location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: g.safeAreaInsets.bottom + 20)
+            }
+            .ignoresSafeArea()
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+private extension View {
+    /// The workout bar shows only while a workout is under way. Before the
+    /// user starts one, the tab bar stands alone.
+    @ViewBuilder func workoutAccessory(_ active: Bool) -> some View {
+        if #available(iOS 26.1, *) {
+            tabViewBottomAccessory(isEnabled: active) { WorkoutAccessory() }
+        } else {
+            tabViewBottomAccessory { if active { WorkoutAccessory() } }
+        }
+    }
+}
+
+/// Rides above the glass tab bar while a workout is in progress: one tap away
+/// from every tab, with the rest countdown showing.
+private struct WorkoutAccessory: View {
+    @Environment(WorkoutSession.self) private var session
+    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+
+    var body: some View {
+        HStack(spacing: Space.g3) {
+            Image(systemName: session.isResting ? "timer" : "dumbbell.fill")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(Sprint.coral)
+                .symbolEffect(.pulse, isActive: session.isResting && !Motion.uiTesting)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                if placement != .inline { subtitle.font(.caption).foregroundStyle(Sprint.muted).lineLimit(1) }
+            }
+            Spacer(minLength: 0)
+            if session.isActive {
+                if let end = session.restEndsAt, end > .now {
+                    Countdown(start: .now, end: end)
+                        .font(.display(20, .heavy)).monospacedDigit()
+                        .foregroundStyle(Sprint.coral)
+                        .frame(width: 52, alignment: .trailing)
+                }
+            }
+        }
+        .padding(.horizontal, Space.g4)
+        .contentShape(.rect)
+        .onTapGesture { if session.isActive { session.showsLogger = true } }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("workoutAccessory")
+    }
+
+    private var title: String {
+        guard session.isActive else { return Mock.workoutName }
+        let sets = session.currentSets
+        let next = min((sets.firstIndex { !$0.done } ?? sets.count - 1) + 1, sets.count)
+        return "\(session.lift.name) · set \(next) of \(sets.count)"
+    }
+
+    @ViewBuilder private var subtitle: some View {
+        if session.isActive, session.startedAt != nil {
+            HStack(spacing: 4) { Text(Mock.workoutName); Text("·"); WorkoutClock(); if session.isPaused { Text("· paused") } }
+        } else {
+            Text("6 lifts · about 58 min")
+        }
+    }
+}
+
+/// The zoom from Home's workout card into the live workout.
+enum WorkoutZoom { static let id = "todayWorkout" }
+
+extension EnvironmentValues {
+    @Entry var workoutZoom: Namespace.ID? = nil
+}
+
+extension View {
+    /// Marks the view the live workout zooms out of, when a zoom is set up.
+    @ViewBuilder func workoutZoomSource(_ ns: Namespace.ID?) -> some View {
+        if let ns {
+            matchedTransitionSource(id: WorkoutZoom.id, in: ns) { $0.clipShape(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)) }
+        } else {
+            self
+        }
+    }
+}
